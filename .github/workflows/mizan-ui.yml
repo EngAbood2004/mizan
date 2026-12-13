@@ -1,0 +1,147 @@
+name: Mizan UI gallery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mizan-ui.yml', 'app/**', 'resources/**', 'routes/**', 'config/**', 'database/**', 'lang/**', 'bootstrap/**']
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mongo:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mongodb, mbstring, intl, sqlite3, pdo_sqlite
+          coverage: none
+          tools: composer:v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Laravel and seed temporary MongoDB
+        run: |
+          composer create-project laravel/laravel runtime '^12.0' --no-interaction --prefer-dist
+          cd runtime
+          composer require mongodb/laravel-mongodb:^5 --no-interaction
+          rm -f database/migrations/0001_01_01_*.php
+          cp -R ../{app,bootstrap,config,database,lang,resources,routes} .
+          sed -i '/^\(DB_CONNECTION\|SESSION_DRIVER\|CACHE_STORE\|QUEUE_CONNECTION\|APP_URL\|APP_DEBUG\)=/d' .env
+          cat >> .env <<'ENV'
+
+          DB_CONNECTION=mongodb
+          MONGODB_URI=mongodb://127.0.0.1:27017
+          MONGODB_DATABASE=mizan_ci
+          SESSION_DRIVER=file
+          CACHE_STORE=file
+          QUEUE_CONNECTION=sync
+          APP_URL=http://127.0.0.1:8000
+          APP_DEBUG=false
+          ENV
+          composer dump-autoload
+          php artisan migrate --seed --force
+      - name: Capture pages and build offline gallery
+        run: |
+          npm install --no-save playwright@1.56.1
+          npx playwright install --with-deps chromium
+          mkdir gallery
+          php -S 127.0.0.1:8000 -t runtime/public runtime/public/index.php > /tmp/server.log 2>&1 &
+          trap 'kill $! || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8000/login >/dev/null
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import { writeFileSync, appendFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const browser = await chromium.launch();
+          const baseURL = 'http://127.0.0.1:8000';
+          let count = 0;
+          let html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Mizan</title><style>body{background:#102523;color:white;font:16px system-ui;margin:4%}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:24px}img{width:100%;border-radius:10px}a{color:#86efac}</style><h1>Mizan · ميزان</h1>';
+          try {
+            for (const locale of ['ar','en'])
+            for (const width of [1440,390])
+            for (const colorScheme of ['light','dark']) {
+              const group = [locale,width === 390 ? 'mobile':'desktop',colorScheme].join('-');
+              const page = await browser.newPage({baseURL,locale,colorScheme,viewport:{width,height:width===390?844:960}});
+              page.setDefaultTimeout(15000);
+              page.on('pageerror', e => console.error(e.message));
+              html += '<h2>'+group+'</h2><main>';
+              async function visit(path) {
+                const res = await page.goto(path);
+                assert(res.ok(), path+' HTTP '+res.status());
+                assert.equal(new URL(page.url()).pathname,new URL(path,baseURL).pathname);
+                assert.equal(await page.locator('html').getAttribute('lang'),locale);
+                await page.waitForFunction(() => window.Alpine && window.tailwind && getComputedStyle(document.body).marginTop === '0px');
+                await page.evaluate(() => document.fonts.ready.then(()=>true));
+              }
+              async function shot(name) {
+                const file = group+'/'+name+'.png';
+                console.log(file);
+                await page.mouse.move(0,0);
+                await page.evaluate(()=>window.scrollTo(0,0));
+                await page.screenshot({path:'gallery/'+file,fullPage:true,animations:'disabled'});
+                html += '<a href="'+file+'">'+name+'<br><img loading="lazy" src="'+file+'" alt="'+name+'"></a>';
+                count++;
+              }
+              await visit('/register');
+              await shot('register');
+              await visit('/login');
+              await shot('login');
+              await page.fill('#email','demo@mizan.test');
+              await page.fill('#password','password');
+              await page.press('#password','Enter');
+              await page.waitForURL(baseURL+'/');
+              await page.goto('/locale/'+locale);
+              await visit('/');
+              await page.waitForFunction(()=>window.Chart?.getChart('flow')?.width > 0);
+              await page.evaluate(()=>Chart.getChart('flow').update('none'));
+              await shot('dashboard');
+              for (const section of ['accounts','transactions']) {
+                await visit('/'+section);
+                await shot(section);
+                const edit = await page.locator('a[href*="/'+section+'/"][href$="/edit"]').first().getAttribute('href');
+                assert(edit);
+                await visit(edit);
+                await shot(section+'-edit');
+                await visit('/'+section+'/create');
+                if (section==='accounts') await shot('accounts-create');
+                else for (const type of ['expense','income','transfer']) {
+                  const radio = page.locator('input[name="type"][value="'+type+'"]');
+                  await radio.evaluate(el=>el.click());
+                  assert(await radio.isChecked());
+                  await page.evaluate(()=>new Promise(resolve=>Alpine.nextTick(()=>resolve(true))));
+                  await shot('transactions-create-'+type);
+                }
+              }
+              await visit('/settings');
+              await shot('settings');
+              html += '</main>';
+              await page.close();
+            }
+            assert.equal(count,96);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY,'Captured '+count+' screenshots. Extract **mizan-ui** and open **index.html**.');
+          } finally {
+            writeFileSync('gallery/index.html',html);
+            await browser.close();
+          }
+          JS
+      - if: failure()
+        run: |
+          tail -30 /tmp/server.log || true
+          grep -m5 'ERROR' runtime/storage/logs/laravel.log | cut -c1-250 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mizan-ui
+          path: gallery/
+          retention-days: 30
