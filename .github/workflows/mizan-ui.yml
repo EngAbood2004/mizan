@@ -66,6 +66,7 @@ jobs:
           const browser = await chromium.launch();
           const baseURL = 'http://127.0.0.1:8000';
           let count = 0;
+          let cookies;
           let html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Mizan</title><style>body{background:#102523;color:white;font:16px system-ui;margin:4%}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:24px}img{width:100%;border-radius:10px}a{color:#86efac}</style><h1>Mizan · ميزان</h1>';
           try {
             for (const locale of ['ar','en'])
@@ -97,10 +98,15 @@ jobs:
               await shot('register');
               await visit('/login');
               await shot('login');
-              await page.fill('#email','demo@mizan.test');
-              await page.fill('#password','password');
-              await page.press('#password','Enter');
-              await page.waitForURL(baseURL+'/');
+              if (cookies) {
+                await page.context().addCookies(cookies);
+              } else {
+                await page.fill('#email','demo@mizan.test');
+                await page.fill('#password','password');
+                await page.press('#password','Enter');
+                await page.waitForURL(baseURL+'/');
+                cookies = await page.context().cookies();
+              }
               await page.goto('/locale/'+locale);
               await visit('/');
               await page.waitForFunction(()=>window.Chart?.getChart('flow')?.width > 0);
